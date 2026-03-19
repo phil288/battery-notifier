@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Data;
@@ -6,123 +6,137 @@ using System.Drawing;
 using System.Linq;
 using System.Text;
 using System.Windows.Forms;
-using System.Management;
 using System.IO;
+using System.Runtime.InteropServices;
 
 namespace BatteryNotifier
 {
     public partial class Form1 : Form
     {
-        Timer timer = new Timer();
-        int minValue = 20;
-        public Form1()
+        private Timer timer = new Timer();
+        private int minValue = 20;
+        private IPowerStatusProvider powerStatusProvider;
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern bool DestroyIcon(IntPtr handle);
+
+        public Form1() : this(new SystemPowerStatusProvider())
         {
+        }
+
+        public Form1(IPowerStatusProvider provider)
+        {
+            this.powerStatusProvider = provider;
             try
             {
                 string file = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "min-battery.txt");
                 if (File.Exists(file))
                 {
-                    minValue = int.Parse(File.ReadAllText(file));
-                }
-            }
-            catch (Exception)
-            {
-
-            }
-            InitializeComponent();
-            this.Hide();
-            this.ShowInTaskbar = false;
-            timer.Interval = 60*1000;
-            timer.Tick += Timer_Tick;
-            timer.Start();
-            this.Timer_Tick();
-        }
-
-        private void Timer_Tick(object sender = null, EventArgs e = null)
-        {
-            try
-            {
-                ObjectQuery query = new ObjectQuery("Select * FROM Win32_Battery");
-                ManagementObjectSearcher searcher = new ManagementObjectSearcher(query);
-
-                ManagementObjectCollection collection = searcher.Get();
-
-                double batteryStatus = 0;
-                foreach (ManagementObject mo in collection)
-                {
-                    foreach (PropertyData property in mo.Properties)
+                    if (int.TryParse(File.ReadAllText(file), out int val))
                     {
-                        if (property.Name == "BatteryStatus")
-                        {
-                            double.TryParse(property.Value.ToString(), out batteryStatus);
-                        }
-                        if (property.Name == "EstimatedChargeRemaining")
-                        {
-                            if (double.TryParse(property.Value.ToString(), out double charge))
-                            {
-                                if (charge == 100)
-                                {
-                                    this.notifyIcon1.Text = "ok";
-                                }
-                                else
-                                {
-                                    this.notifyIcon1.Text = charge.ToString() + "%";
-                                }
-                                if (batteryStatus == 1)
-                                {
-                                    this.CreateTextIcon(charge.ToString(), Color.Red);
-                                }
-                                else
-                                {
-                                    if (charge == 100)
-                                    {
-                                        this.CreateTextIcon("ok", Color.Green);
-                                    }
-                                    else
-                                    {
-                                        this.CreateTextIcon(charge.ToString(), Color.Green);
-                                    }
-                                }
-                                if (charge <= this.minValue && batteryStatus == 1)
-                                {
-                                    this.Show();
-                                    this.Activate();
-                                    this.BringToFront();
-                                    this.WindowState = FormWindowState.Normal;
-                                }
-                                else
-                                {
-                                    this.Hide();
-                                    this.WindowState = FormWindowState.Minimized;
-                                }
-                            }
-                        }
-                        Console.WriteLine("Property {0}: Value is {1}", property.Name, property.Value);
+                        minValue = val;
                     }
                 }
             }
             catch (Exception)
             {
+                // Ignore errors reading config
+            }
 
+            InitializeComponent();
+            this.Hide();
+            this.ShowInTaskbar = false;
+            timer.Interval = 60 * 1000;
+            timer.Tick += Timer_Tick;
+            timer.Start();
+
+            // Initial check
+            UpdateStatus();
+        }
+
+        private void Timer_Tick(object sender, EventArgs e)
+        {
+            UpdateStatus();
+        }
+
+        private void UpdateStatus()
+        {
+            try
+            {
+                float chargePercent = powerStatusProvider.BatteryLifePercent * 100;
+                bool isDischarging = (powerStatusProvider.BatteryChargeStatus & BatteryChargeStatus.Charging) == 0 &&
+                                   (powerStatusProvider.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0;
+
+                string displayPercent = chargePercent >= 100 ? "ok" : ((int)chargePercent).ToString();
+                this.notifyIcon1.Text = chargePercent >= 100 ? "ok" : $"{(int)chargePercent}%";
+
+                Color iconColor = isDischarging ? Color.Red : Color.Green;
+                this.CreateTextIcon(displayPercent, iconColor);
+
+                if (chargePercent <= this.minValue && isDischarging)
+                {
+                    if (this.WindowState == FormWindowState.Minimized || !this.Visible)
+                    {
+                        this.Show();
+                        this.Activate();
+                        this.BringToFront();
+                        this.WindowState = FormWindowState.Normal;
+                    }
+                }
+                else
+                {
+                    this.Hide();
+                    this.WindowState = FormWindowState.Minimized;
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("Error updating status: " + ex.Message);
             }
         }
+
+        private IntPtr currentIconHandle = IntPtr.Zero;
+
         public void CreateTextIcon(string str, Color color)
         {
-            Font fontToUse = new Font("Arial", 12, FontStyle.Regular, GraphicsUnit.Pixel);
-            Brush brushToUse = new SolidBrush(color);
-            Bitmap bitmapText = new Bitmap(16, 16);
-            Graphics g = System.Drawing.Graphics.FromImage(bitmapText);
-            IntPtr hIcon;
-            g.Clear(Color.Transparent);
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
-            g.DrawString(str, fontToUse, brushToUse, 0, 0);
-            hIcon = (bitmapText.GetHicon());
-            this.notifyIcon1.Icon = System.Drawing.Icon.FromHandle(hIcon);
+            using (Font fontToUse = new Font("Arial", 12, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (Brush brushToUse = new SolidBrush(color))
+            using (Bitmap bitmapText = new Bitmap(16, 16))
+            {
+                using (Graphics g = Graphics.FromImage(bitmapText))
+                {
+                    g.Clear(Color.Transparent);
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.SingleBitPerPixelGridFit;
+                    g.DrawString(str, fontToUse, brushToUse, 0, 0);
+                }
+
+                IntPtr hIcon = bitmapText.GetHicon();
+                Icon newIcon = Icon.FromHandle(hIcon);
+
+                // Clean up old icon
+                if (currentIconHandle != IntPtr.Zero)
+                {
+                    DestroyIcon(currentIconHandle);
+                }
+
+                this.notifyIcon1.Icon = newIcon;
+                currentIconHandle = hIcon;
+            }
+        }
+
+        protected override void OnFormClosing(FormClosingEventArgs e)
+        {
+            if (currentIconHandle != IntPtr.Zero)
+            {
+                DestroyIcon(currentIconHandle);
+            }
+            base.OnFormClosing(e);
         }
 
         private void notifyIcon1_DoubleClick(object sender, EventArgs e)
         {
-
+            // Optional: Toggle visibility on double click if needed,
+            // but the requirement seems to be forced visibility on low battery.
         }
     }
 }
